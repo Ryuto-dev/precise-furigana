@@ -132,6 +132,88 @@ function segmentsToRuby(segments) {
 }
 ```
 
+### Annotating running text
+
+All of the above assumes you already have a (spelling, reading) pair. Running text gives you something else: inflected forms such as <span lang="ja">食べた</span> and <span lang="ja">書いた</span>, whose surface form is not the dictionary form that JMdict lists. Annotating them takes three steps:
+
+1. Tokenize the text with a morphological analyzer or an LLM, which gives each token's dictionary form and reading. As [noted above](#finding-the-reading-and-segmentation-given-only-the-spelling), tokenizers are not guaranteed to output JMdict entries; that problem is out of scope for this project.
+2. Look up the token's (dictionary form, reading) pair in the database.
+3. Keep the record's ruby, and replace the kana after its last ruby with the corresponding portion of the token as written.
+
+Step 3 works because the segments always spell out the record's `spelling` exactly. Everything up to and including the last ruby is shared between the dictionary form and the inflected form, so only the kana after the last ruby need to be swapped. For the token <span lang="ja">食べた</span> (dictionary form <span lang="ja">食べる</span>, reading <span lang="ja">たべる</span>), step 2 finds <code lang="ja">[["食", "た"], "べる"]</code> and step 3 replaces <span lang="ja">べる</span> with <span lang="ja">べた</span>, giving <span lang="ja"><ruby>食<rt>た</rt></ruby>べた</span>.
+
+```js
+function findRecord(spelling, reading) {
+  for (const entry of Object.values(database.entries)) {
+    const record = entry.find((r) => r.spelling === spelling && r.reading === reading);
+    if (record && record.pairing !== "mispaired" && record.pairing !== "phonetic") {
+      return record;
+    }
+  }
+
+  return undefined;
+}
+
+function segmentsForRunningText(segments, surface) {
+  // The last segment that carries ruby. Everything after it is kana which the
+  // surface form may have inflected.
+  let lastRuby = -1;
+  for (let i = 0; i < segments.length; i++) {
+    if (Array.isArray(segments[i])) {
+      lastRuby = i;
+    }
+  }
+
+  if (lastRuby === -1) {
+    // Kana-only words get no ruby either way.
+    return [surface];
+  }
+
+  const head = segments.slice(0, lastRuby + 1);
+  const headText = head.map((s) => (Array.isArray(s) ? s[0] : s)).join("");
+  if (!surface.startsWith(headText)) {
+    // Not this record's dictionary form with a different ending.
+    return [surface];
+  }
+
+  const tail = surface.slice(headText.length);
+  return tail === "" ? head : [...head, tail];
+}
+```
+
+Given a token, the whole pipeline is then:
+
+```js
+function annotateToken({ surface, dictionaryForm, reading }) {
+  const record = findRecord(dictionaryForm, reading);
+  return record ? segmentsForRunningText(record.segments, surface) : [surface];
+}
+
+// A tokenizer would give you something like this for 寿司を食べた:
+const tokens = [
+  { surface: "寿司", dictionaryForm: "寿司", reading: "すし" },
+  { surface: "を", dictionaryForm: "を", reading: "を" },
+  { surface: "食べた", dictionaryForm: "食べる", reading: "たべる" },
+];
+
+const annotated = tokens.map(annotateToken);
+```
+
+(As with `findSegmentation()` above, `findRecord()` scans the whole database for each token; real software should build a `Map` from spelling and reading to the record once, instead.)
+
+Step 2 can fail: a token's dictionary form and reading need not correspond to a pair in JMdict. When it does, leave the token as it is, or fall back to a kana-only annotation; a ruby that teaches a wrong reading is worse than no ruby. The lookup also skips records marked `"mispaired"` and `"phonetic"`; if only such a record exists, use it only when you are annotating pronunciation.
+
+Step 3 is exact wherever the kana after the last ruby carry the whole inflection, which is the normal case for okurigana: <span lang="ja">書く</span> → <span lang="ja">書いた</span>, <span lang="ja">食べる</span> → <span lang="ja">食べます</span>, <span lang="ja">高い</span> → <span lang="ja">高かった</span>, <span lang="ja">静か</span> → <span lang="ja">静かな</span>. A bounded number of records behave differently, because the sound of the last ruby itself changes:
+
+| Spelling                                                         | Reading                                                | Records (corpus 1.20261130.0) | What step 3 gets wrong                                                                                                                                                                                                                         |
+| ---------------------------------------------------------------- | ------------------------------------------------------ | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| <span lang="ja">～来る</span>                                    | <span lang="ja">くる</span>                            | 73                            | <span lang="ja">くる</span> becomes <span lang="ja">こ</span> and <span lang="ja">き</span>: <span lang="ja">来ない</span> is <span lang="ja"><ruby>来<rt>こ</rt></ruby>ない</span>, not <span lang="ja"><ruby>来<rt>く</rt></ruby>ない</span> |
+| <span lang="ja">～良い</span>                                    | <span lang="ja">いい</span>                            | 200                           | <span lang="ja">いい</span> becomes <span lang="ja">よ</span>: <span lang="ja">良かった</span> is <span lang="ja"><ruby>良<rt>よ</rt></ruby>かった</span>, not <span lang="ja"><ruby>良<rt>い</rt></ruby>かった</span>                         |
+| <span lang="ja">為る</span>, <span lang="ja">為</span>           | <span lang="ja">する</span>, <span lang="ja">す</span> | 2                             | <span lang="ja">する</span> becomes <span lang="ja">し</span> and <span lang="ja">せ</span> (<span lang="ja">しない</span>, <span lang="ja">せず</span>), so the ruby over <span lang="ja">為</span> must change with the form                 |
+| <span lang="ja">馬九行駆</span>, <span lang="ja">馬九行久</span> | <span lang="ja">うまくいく</span>                      | 2                             | the last kanji is read <span lang="ja">く</span> but becomes <span lang="ja">っ</span>: <span lang="ja">馬九行って</span> keeps no kanji for it                                                                                                |
+
+The counts are from the corpus built from JMdict 2026-11-30 (version `1.20261130.0`), and drift slightly with each weekly update. They are few enough that a small table of irregular forms, or handing those tokens to an LLM, covers them; everything outside that list follows the mechanical rule.
+
 ## Tricky cases and how we handle them
 
 ### Jukujikun
